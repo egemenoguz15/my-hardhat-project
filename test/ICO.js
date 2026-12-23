@@ -1,59 +1,73 @@
-const { expect } = require("chai");
-const { ethers } = require("hardhat");
+import { expect } from "chai";
+import { network } from "hardhat";
 
-describe("ICO", function () {
-  let Token, token, ICO, ico, owner, investor;
+const { ethers, networkHelpers } = await network.create();
+const eth = ethers.parseEther;
+const FOR_SALE = eth("5000");
 
-  beforeEach(async function () {
-    [owner, investor] = await ethers.getSigners();
+describe("ICO", () => {
+  let token, ico, owner, buyer;
 
-    Token = await ethers.getContractFactory("MyToken");
-    token = await Token.deploy(ethers.utils.parseEther("1000000"));
-    await token.deployed();
-
-    ICO = await ethers.getContractFactory("ICO");
-    // rate = 1000 tokens per ether, duration = 10 (seconds or blocks depending on ICO contract)
-    ico = await ICO.deploy(token.address, 1000, 10);
-    await ico.deployed();
-
-    // Transfer tokens to ICO contract for selling
-    await token.transfer(ico.address, ethers.utils.parseEther("500000"));
+  beforeEach(async () => {
+    [owner, buyer] = await ethers.getSigners();
+    token = await ethers.deployContract("MyToken", [eth("1000000")]);
+    ico = await ethers.deployContract("ICO", [token.target, 1000n, 10n]); // 1000 per ETH, 10 minutes
+    await token.transfer(ico.target, FOR_SALE);
   });
 
-  it("Investor can buy tokens", async function () {
-    await ico.connect(investor).buyTokens({ value: ethers.utils.parseEther("1") });
-    const investorBalance = await token.balanceOf(investor.address);
-    expect(investorBalance).to.equal(ethers.utils.parseEther("1000"));
+  const endSale = () => networkHelpers.time.increase(10 * 60);
+
+  it("sells tokens at the fixed rate", async () => {
+    await expect(ico.connect(buyer).buyTokens({ value: eth("1.5") }))
+      .to.emit(ico, "TokensPurchased")
+      .withArgs(buyer.address, eth("1.5"), eth("1500"));
+    expect(await token.balanceOf(buyer.address)).to.equal(eth("1500"));
+    expect(await ethers.provider.getBalance(ico.target)).to.equal(eth("1.5"));
   });
 
-  it("ICO rejects purchases after deadline", async function () {
-    // Increase time by 11 (seconds or blocks, match ICO logic)
-    await ethers.provider.send("evm_increaseTime", [11]);
-    await ethers.provider.send("evm_mine");
-    await expect(
-      ico.connect(investor).buyTokens({ value: ethers.utils.parseEther("1") })
-    ).to.be.revertedWith("ICO has ended");
+  it("treats a plain ETH transfer as a purchase", async () => {
+    await buyer.sendTransaction({ to: ico.target, value: eth("1") });
+    expect(await token.balanceOf(buyer.address)).to.equal(eth("1000"));
   });
 
-  it("Owner can withdraw unsold tokens after ICO", async function () {
-    await ethers.provider.send("evm_increaseTime", [11]);
-    await ethers.provider.send("evm_mine");
-    const before = await token.balanceOf(owner.address);
+  it("can sell exactly everything, but not more", async () => {
+    await expect(ico.connect(buyer).buyTokens({ value: eth("5") + 1n }))
+      .to.be.revertedWithCustomError(ico, "NotEnoughTokens")
+      .withArgs(FOR_SALE + 1000n, FOR_SALE);
+    await ico.connect(buyer).buyTokens({ value: eth("5") });
+    expect(await token.balanceOf(ico.target)).to.equal(0n);
+  });
+
+  it("refuses a purchase without ETH", async () => {
+    await expect(ico.connect(buyer).buyTokens())
+      .to.be.revertedWithCustomError(ico, "NoEthSent");
+  });
+
+  it("refuses purchases from the deadline on", async () => {
+    await networkHelpers.time.setNextBlockTimestamp(await ico.endTime());
+    await expect(ico.connect(buyer).buyTokens({ value: 1n }))
+      .to.be.revertedWithCustomError(ico, "SaleEnded");
+  });
+
+  it("pays the raised ETH to the owner", async () => {
+    await ico.connect(buyer).buyTokens({ value: eth("2") });
+    await expect(ico.withdrawETH())
+      .to.changeEtherBalances(ethers, [owner, ico], [eth("2"), -eth("2")]);
+  });
+
+  it("returns unsold tokens only after the sale", async () => {
+    await expect(ico.withdrawUnsoldTokens())
+      .to.be.revertedWithCustomError(ico, "SaleStillOpen");
+    await endSale();
     await ico.withdrawUnsoldTokens();
-    const after = await token.balanceOf(owner.address);
-    expect(after).to.be.gt(before);
+    expect(await token.balanceOf(owner.address)).to.equal(eth("1000000"));
   });
 
-  it("Owner can withdraw ETH raised", async function () {
-    await ico.connect(investor).buyTokens({ value: ethers.utils.parseEther("2") });
-    const before = await ethers.provider.getBalance(owner.address);
-    const tx = await ico.withdrawETH();
-    const receipt = await tx.wait();
-    const gasUsed = receipt.gasUsed.mul(receipt.effectiveGasPrice);
-    const after = await ethers.provider.getBalance(owner.address);
-    expect(after).to.be.closeTo(
-      before.add(ethers.utils.parseEther("2")).sub(gasUsed),
-      ethers.utils.parseEther("0.01")
-    );
+  it("keeps everyone else away from the funds", async () => {
+    await endSale();
+    await expect(ico.connect(buyer).withdrawETH())
+      .to.be.revertedWithCustomError(ico, "OnlyOwner");
+    await expect(ico.connect(buyer).withdrawUnsoldTokens())
+      .to.be.revertedWithCustomError(ico, "OnlyOwner");
   });
 });
