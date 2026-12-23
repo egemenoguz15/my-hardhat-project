@@ -1,29 +1,26 @@
-const hre = require("hardhat");
+// Deploys the token and the sale, funds the sale and points the web page at it.
+import { writeFile } from "node:fs/promises";
+import { network } from "hardhat";
 
-async function main() {
-  const { ethers } = hre;
+const SUPPLY = "1000000";
+const FOR_SALE = "500000";
+const TOKENS_PER_ETH = 1000n;
+const MINUTES = BigInt(process.env.SALE_MINUTES ?? 7 * 24 * 60);
 
-  const [deployer] = await ethers.getSigners();
+const { ethers } = await network.create();
+const [deployer] = await ethers.getSigners();
+const { chainId } = await ethers.provider.getNetwork();
+console.log(`Deploying from ${deployer.address} on chain ${chainId}`);
 
-  console.log("Deploying contracts with the account:", deployer.address);
+const token = await ethers.deployContract("MyToken", [ethers.parseEther(SUPPLY)]);
+await token.waitForDeployment();
+const ico = await ethers.deployContract("ICO", [token.target, TOKENS_PER_ETH, MINUTES]);
+await ico.waitForDeployment();
+await (await token.transfer(ico.target, ethers.parseEther(FOR_SALE))).wait();
 
-  const Token = await ethers.getContractFactory("MyToken");
-  const token = await Token.deploy(ethers.parseEther("1000000")); // BURADA .utils yok
-  await token.deployed();
-  console.log("MyToken deployed to:", token.address);
+console.log(`MyToken: ${token.target}`);
+console.log(`ICO:     ${ico.target} (holds ${FOR_SALE} MYT)`);
 
-  const ICO = await ethers.getContractFactory("ICO");
-  const ico = await ICO.deploy(token.address, 1000, 10);
-  await ico.deployed();
-  console.log("ICO deployed to:", ico.address);
-
-  await token.transfer(ico.address, ethers.parseEther("500000")); // BURADA DA .utils yok
-  console.log("Transferred 500000 tokens to ICO contract");
-}
-
-main()
-  .then(() => process.exit(0))
-  .catch((error) => {
-    console.error(error);
-    process.exit(1);
-  });
+const target = new URL("../frontend/.env.local", import.meta.url);
+await writeFile(target, `VITE_ICO_ADDRESS=${ico.target}\nVITE_CHAIN_ID=${chainId}\n`);
+console.log("Wrote frontend/.env.local");
